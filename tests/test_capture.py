@@ -207,6 +207,121 @@ def test_capture_all_works_while_streaming(tmp_path):
         service.shutdown()
 
 
+def test_exclusive_preview_pauses_for_sequential_capture(tmp_path, monkeypatch):
+    from hamster_hoarding import service as service_module
+
+    active = set()
+    opened = []
+    real_create = service_module.create_camera
+
+    def tracking_create(cs):
+        cam = real_create(cs)
+        start, stop = cam.start, cam.stop
+
+        def tracked_start():
+            assert not active
+            start()
+            active.add(cs.name)
+            opened.append(cs.name)
+
+        def tracked_stop():
+            stop()
+            active.remove(cs.name)
+
+        cam.start, cam.stop = tracked_start, tracked_stop
+        return cam
+
+    monkeypatch.setattr(service_module, "create_camera", tracking_create)
+    settings = Settings(
+        output_dir=str(tmp_path),
+        warmup_seconds=0,
+        cameras=[CameraSettings(name=f"cam{i}", device="mock") for i in (1, 2, 3)],
+    )
+    service = CaptureService(settings)
+    try:
+        assert service.set_preview_camera("cam1") is None
+        assert service.set_preview_camera("cam2") is None
+        service.new_session("sequential")
+        assert all(result.error is None for result in service.capture_all())
+        assert opened == ["cam1", "cam2", "cam1", "cam2", "cam3", "cam2"]
+        assert active == {"cam2"}
+        assert set(service.cameras) == {"cam2"}
+    finally:
+        service.shutdown()
+    assert not active
+
+
+def test_preview_restart_failure_is_reported(tmp_path, monkeypatch):
+    from hamster_hoarding import service as service_module
+
+    real_create = service_module.create_camera
+    created = []
+
+    def failing_restart(cs):
+        cam = real_create(cs)
+        if not created:
+            start = cam.start
+            attempts = 0
+
+            def start_once():
+                nonlocal attempts
+                attempts += 1
+                if attempts > 1:
+                    raise RuntimeError("restart failed")
+                start()
+
+            cam.start = start_once
+        created.append(cam)
+        return cam
+
+    monkeypatch.setattr(service_module, "create_camera", failing_restart)
+    settings = Settings(
+        output_dir=str(tmp_path),
+        warmup_seconds=0,
+        cameras=[CameraSettings(name="cam1", device="mock")],
+    )
+    service = CaptureService(settings)
+    errors = []
+    service.on_preview_error = lambda name, error: errors.append((name, error))
+    try:
+        assert service.set_preview_camera("cam1") is None
+        assert service.capture_all()[0].error is None
+        assert errors == [("cam1", "restart failed")]
+        assert not service.cameras
+    finally:
+        service.shutdown()
+
+
+def test_scheduled_capture_with_exclusive_preview(tmp_path):
+    import threading
+
+    settings = Settings(
+        output_dir=str(tmp_path),
+        warmup_seconds=0,
+        interval_minutes=10,
+        cameras=[CameraSettings(name=f"cam{i}", device="mock") for i in (1, 2)],
+    )
+    service = CaptureService(settings)
+    completed = threading.Event()
+    captured = []
+
+    def on_results(results):
+        captured.extend(results)
+        completed.set()
+
+    service.on_results = on_results
+    try:
+        assert service.set_preview_camera("cam1") is None
+        service.new_session("scheduled")
+        service.start_schedule()
+        assert completed.wait(10)
+        assert [result.camera for result in captured] == ["cam1", "cam2"]
+        assert all(result.error is None for result in captured)
+        assert set(service.cameras) == {"cam1"}
+    finally:
+        service.shutdown()
+
+
 def test_notes_are_timestamped_and_appended(tmp_path):
     settings = Settings(output_dir=str(tmp_path), cameras=[])
     session = Session(settings, "n")

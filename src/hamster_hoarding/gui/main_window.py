@@ -7,6 +7,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -29,6 +31,37 @@ from hamster_hoarding.config import LAST_USED_CONFIG, CameraSettings, Settings, 
 from hamster_hoarding.service import CaptureResult, CaptureService
 
 PREVIEW_SIZE = (480, 270)
+
+
+def frame_pixmap(bgr) -> QPixmap:
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    h, w, _ = rgb.shape
+    return QPixmap.fromImage(QImage(rgb.data, w, h, rgb.strides[0], QImage.Format_RGB888))
+
+
+class FullscreenPreview(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Live preview")
+        self.image = QLabel("Waiting for a frame...")
+        self.image.setAlignment(Qt.AlignCenter)
+        self.image.setStyleSheet("background: #222; color: #aaa;")
+        self.image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.status = QLabel()
+        close_btn = QPushButton("Exit full screen (Esc)")
+        close_btn.clicked.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.image, 1)
+        layout.addWidget(self.status)
+        layout.addWidget(close_btn)
+
+    def show_frame(self, bgr) -> None:
+        ratio = self.image.devicePixelRatioF()
+        pixmap = frame_pixmap(bgr).scaled(
+            self.image.size() * ratio, Qt.KeepAspectRatio, Qt.SmoothTransformation
+        )
+        pixmap.setDevicePixelRatio(ratio)
+        self.image.setPixmap(pixmap)
 
 
 class CameraTile(QGroupBox):
@@ -47,6 +80,18 @@ class CameraTile(QGroupBox):
         layout = QVBoxLayout(self)
         layout.addWidget(self.image)
         layout.addWidget(self.info)
+        self.live_check = QCheckBox("Live preview")
+        self.live_check.setToolTip(
+            "Preview this camera. Only one camera can be previewed at a time; "
+            "preview pauses while captures are taken."
+        )
+        self.fullscreen_btn = QPushButton("Full screen")
+        self.fullscreen_btn.setEnabled(False)
+        self.fullscreen_btn.setToolTip("Show the selected live preview full screen")
+        preview_row = QHBoxLayout()
+        preview_row.addWidget(self.live_check)
+        preview_row.addWidget(self.fullscreen_btn)
+        layout.addLayout(preview_row)
 
         self.history: list[Path] = []
         self.browse_index: int | None = None  # None = follow live / newest
@@ -117,11 +162,8 @@ class CameraTile(QGroupBox):
 
     def show_frame(self, bgr) -> None:
         """Display a BGR image (live frame or one loaded from disk) with its quality readout."""
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        h, w, _ = rgb.shape
-        qimg = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888)
         self.image.setPixmap(
-            QPixmap.fromImage(qimg).scaled(
+            frame_pixmap(bgr).scaled(
                 self.image.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
             )
         )
@@ -187,7 +229,8 @@ class _Bridge(QObject):
     """Moves results from worker threads onto the GUI thread."""
 
     results = Signal(list)
-    live_changed = Signal(dict)  # {camera: error} after opening/closing streams
+    live_changed = Signal(object, object)  # requested camera and optional error
+    preview_error = Signal(str, str)
 
 
 class MainWindow(QMainWindow):
@@ -200,7 +243,23 @@ class MainWindow(QMainWindow):
         self.bridge = _Bridge()
         self.bridge.results.connect(self._on_results)
         self.bridge.live_changed.connect(self._on_live_changed)
+        self.bridge.preview_error.connect(self._on_preview_error)
         self.service.on_results = self.bridge.results.emit
+        self.service.on_preview_error = self.bridge.preview_error.emit
+        self.preview_name = (
+            settings.preview_camera or settings.cameras[0].name
+            if settings.live_preview and settings.cameras
+            else None
+        )
+        invalid_preview = (
+            self.preview_name is not None
+            and self.preview_name not in {cam.name for cam in settings.cameras}
+        )
+        if invalid_preview:
+            self.preview_name = None
+            settings.live_preview = False
+        self._preview_thread: threading.Thread | None = None
+        self.fullscreen_preview = FullscreenPreview(self)
 
         central = QWidget()
         root = QVBoxLayout(central)
@@ -211,7 +270,16 @@ class MainWindow(QMainWindow):
         for i, cam in enumerate(settings.cameras):
             tile = CameraTile(cam, settings.metadata_fields, self._tile_changed)
             self.tiles[cam.name] = tile
-            tile.step_requested.connect(lambda delta, t=tile: t.step(delta, self.live))
+            tile.step_requested.connect(
+                lambda delta, t=tile: t.step(delta, self._is_live(t.cam.name))
+            )
+            tile.live_check.setChecked(self._is_live(cam.name))
+            tile.live_check.toggled.connect(
+                lambda checked, name=cam.name: self._live_toggled(name, checked)
+            )
+            tile.fullscreen_btn.clicked.connect(
+                lambda checked=False, name=cam.name: self._show_fullscreen_preview(name)
+            )
             grid.addWidget(tile, i // 2, i % 2)
         root.addLayout(grid)
 
@@ -252,14 +320,6 @@ class MainWindow(QMainWindow):
         output_row.addWidget(self.output_btn)
         root.addLayout(output_row)
 
-        self.live_check = QCheckBox("Live preview")
-        self.live_check.setChecked(settings.live_preview)
-        self.live_check.setToolTip(
-            "On: all cameras stream continuously (use this to adjust settings).\n"
-            "Off: cameras are opened one at a time only to take each capture, which\n"
-            "keeps USB bandwidth free. Tiles then show the last captured image."
-        )
-        root.addWidget(self.live_check)
         self.load_last_check = QCheckBox("Load last saved settings on startup")
         self.load_last_check.setChecked(settings.load_last_saved)
         self.load_last_check.setToolTip(f"Settings are saved automatically to {LAST_USED_CONFIG}")
@@ -290,7 +350,6 @@ class MainWindow(QMainWindow):
         self.stop_btn.clicked.connect(self.stop_schedule)
         self.interval.valueChanged.connect(self._interval_changed)
         self.load_last_check.toggled.connect(self._load_last_toggled)
-        self.live_check.toggled.connect(self._live_toggled)
 
         # Debounced so typing doesn't rewrite the file on every keystroke.
         self._save_timer = QTimer(self)
@@ -303,46 +362,77 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self._refresh_previews)
         self.timer.start(200)
 
-        for tile in self.tiles.values():
-            tile.set_live(self.live)
-        if self.live:
-            for name, err in self.service.open_cameras().items():
-                self._log(f"{name}: {err}")
-                self.tiles[name].show_error(err)
+        for name, tile in self.tiles.items():
+            tile.set_live(self._is_live(name))
+        if invalid_preview and settings.preview_camera is not None:
+            self._log(f"Unknown preview camera: {settings.preview_camera}")
+        if self.preview_name is not None:
+            self._on_live_changed(
+                self.preview_name, self.service.set_preview_camera(self.preview_name)
+            )
+        else:
+            self.service.set_preview_camera(None)
 
-    @property
-    def live(self) -> bool:
-        return self.settings.live_preview
+    def _is_live(self, name: str) -> bool:
+        return self.preview_name == name
 
-    def _live_toggled(self, checked: bool) -> None:
-        self.settings.live_preview = checked
-        self.live_check.setEnabled(False)  # re-enabled once the streams have opened/closed
+    def _live_toggled(self, name: str, checked: bool) -> None:
+        selected = name if checked else None
+        self.fullscreen_preview.reject()
+        self.preview_name = selected
+        self.settings.live_preview = selected is not None
+        self.settings.preview_camera = selected
         self._save_timer.start()
+        for tile_name, tile in self.tiles.items():
+            tile.live_check.blockSignals(True)
+            tile.live_check.setChecked(tile_name == selected)
+            tile.live_check.blockSignals(False)
+            tile.live_check.setEnabled(False)
+            tile.fullscreen_btn.setEnabled(False)
+            tile.set_live(tile_name == selected)
 
         def work():
-            errors = {}
-            if checked:
-                errors = self.service.open_cameras()
-            else:
-                self.service.close_cameras()
-            self.bridge.live_changed.emit(errors)
+            error = self.service.set_preview_camera(selected)
+            self.bridge.live_changed.emit(selected, error)
 
-        threading.Thread(target=work, daemon=True).start()
+        self._preview_thread = threading.Thread(target=work, daemon=True)
+        self._preview_thread.start()
 
-    def _on_live_changed(self, errors: dict) -> None:
-        self.live_check.setEnabled(True)
+    def _on_live_changed(self, name: str | None, error: str | None) -> None:
+        if error is not None:
+            assert name is not None
+            self._on_preview_error(name, error)
+        self.settings.live_preview = self.preview_name is not None
+        self.settings.preview_camera = self.preview_name
+        self._save_timer.start()
+        for tile_name, tile in self.tiles.items():
+            tile.live_check.setEnabled(True)
+            tile.fullscreen_btn.setEnabled(self._is_live(tile_name))
         self._update_output_button()
-        for tile in self.tiles.values():
-            tile.set_live(self.live)
-        for name, err in errors.items():
-            self._log(f"{name}: {err}")
-            self.tiles[name].show_error(err)
-        self._log("Live preview " + ("on" if self.live else "off - cameras open only while capturing"))
+        if error is None:
+            self._log(f"Live preview: {name}" if name else "Live preview off")
+
+    def _on_preview_error(self, name: str, error: str) -> None:
+        self._log(f"{name}: live preview failed - {error}")
+        if self.preview_name != name:
+            return
+        self.preview_name = None
+        self.fullscreen_preview.reject()
+        self.settings.live_preview = False
+        self.settings.preview_camera = None
+        tile = self.tiles[name]
+        tile.live_check.blockSignals(True)
+        tile.live_check.setChecked(False)
+        tile.live_check.blockSignals(False)
+        tile.fullscreen_btn.setEnabled(False)
+        tile.set_live(False)
+        tile.show_error(error)
+        self._save_timer.start()
 
     def _load_history(self) -> None:
         session = self.service.session
         for name, tile in self.tiles.items():
-            tile.set_history(session.images(name) if session else [], self.live)
+            tile.set_history(session.images(name) if session else [], self._is_live(name))
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(text)
@@ -410,11 +500,33 @@ class MainWindow(QMainWindow):
         self._load_history()
 
     def _refresh_previews(self) -> None:
-        for name, cam in self.service.cameras.items():
+        name = self.preview_name
+        if name is not None:
+            cam = self.service.cameras.get(name)
+            if cam is None:
+                if self.fullscreen_preview.isVisible():
+                    self.fullscreen_preview.status.setText(f"{name}: preview paused during capture")
+                return
             tile = self.tiles[name]
             frame = cam.latest()
-            if frame is not None and tile.browse_index is None and self.live:
+            if frame is None or frame.timestamp < cam.started_at:
+                if self.fullscreen_preview.isVisible():
+                    self.fullscreen_preview.status.setText(f"{name}: waiting for a live frame")
+                return
+            if tile.browse_index is None:
                 tile.show_frame(frame.image)
+            if self.fullscreen_preview.isVisible():
+                self.fullscreen_preview.status.setText(f"{name}: live preview")
+                self.fullscreen_preview.show_frame(frame.image)
+
+    def _show_fullscreen_preview(self, name: str) -> None:
+        if not self._is_live(name):
+            return
+        self.fullscreen_preview.image.clear()
+        self.fullscreen_preview.image.setText("Waiting for a frame...")
+        self.fullscreen_preview.status.setText(f"{name}: live preview")
+        self.fullscreen_preview.showFullScreen()
+        self._refresh_previews()
 
     def _ensure_session(self) -> None:
         # A session is fixed once created; changing the name starts a new one.
@@ -506,10 +618,12 @@ class MainWindow(QMainWindow):
                 self._log(f"{r.camera}: saved {r.path.name}{flag}")
                 session = self.service.session
                 if session is not None and r.path.parent.parent.resolve() == session.root.resolve():
-                    self.tiles[r.camera].add_capture(r.path, self.live)
+                    self.tiles[r.camera].add_capture(r.path, self._is_live(r.camera))
 
     def closeEvent(self, event) -> None:
         self.timer.stop()
+        if self._preview_thread is not None:
+            self._preview_thread.join()
         self._save_timer.stop()
         self._save_state()
         self.service.shutdown()

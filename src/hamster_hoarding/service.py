@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -8,6 +9,8 @@ from hamster_hoarding.cameras.camera import Camera, Frame, create_camera
 from hamster_hoarding.cameras.quality import Quality, assess
 from hamster_hoarding.config import CameraSettings, Settings
 from hamster_hoarding.storage import Session
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -26,11 +29,35 @@ class CaptureService:
         self.cameras: dict[str, Camera] = {}
         self.session: Session | None = None
         self.on_results: Callable[[list[CaptureResult]], None] | None = None
+        self.on_preview_error: Callable[[str, str], None] | None = None
         self._stop = threading.Event()
         self._paused = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._capture_lock = threading.Lock()
+        self._exclusive_preview = False
+
+    def set_preview_camera(self, name: str | None) -> str | None:
+        """Switch the exclusive preview stream; return an error if it cannot be opened."""
+        with self._capture_lock:
+            self._exclusive_preview = True
+            if name is not None and name not in {cs.name for cs in self.settings.cameras}:
+                raise ValueError(f"Unknown camera: {name}")
+            if name is not None and set(self.cameras) == {name}:
+                return None
+            for cam in self.cameras.values():
+                cam.stop()
+            self.cameras.clear()
+            if name is None:
+                return None
+            cs = next(cs for cs in self.settings.cameras if cs.name == name)
+            cam = create_camera(cs)
+            try:
+                cam.start()
+            except Exception as exc:  # noqa: BLE001 - report the device failure to the GUI
+                return str(exc)
+            self.cameras[name] = cam
+            return None
 
     def open_cameras(self) -> dict[str, str]:
         """Start all cameras (live preview). Returns {camera_name: error} for failures."""
@@ -85,14 +112,32 @@ class CaptureService:
             self.session = Session(self.settings)
             self.session.start()
         results = []
+        preview_error = None
         with self._capture_lock:
-            for cs in self.settings.cameras:
-                try:
-                    frame, quality = self._grab(cs)
-                    path = self.session.save_image(cs, frame, quality)
-                    results.append(CaptureResult(cs.name, path, quality))
-                except Exception as exc:  # noqa: BLE001 - one bad camera must not stop the rest
-                    results.append(CaptureResult(cs.name, None, None, str(exc)))
+            preview = None
+            if self._exclusive_preview and self.cameras:
+                name, preview = self.cameras.popitem()
+                preview.stop()
+            try:
+                for cs in self.settings.cameras:
+                    try:
+                        frame, quality = self._grab(cs)
+                        path = self.session.save_image(cs, frame, quality)
+                        results.append(CaptureResult(cs.name, path, quality))
+                    except Exception as exc:  # noqa: BLE001 - one bad camera must not stop the rest
+                        results.append(CaptureResult(cs.name, None, None, str(exc)))
+            finally:
+                if preview is not None:
+                    try:
+                        preview.start()
+                        self.cameras[name] = preview
+                    except Exception as exc:  # noqa: BLE001 - report failure to restart preview
+                        preview_error = (name, str(exc))
+        if preview_error:
+            if self.on_preview_error:
+                self.on_preview_error(*preview_error)
+            else:
+                logger.error("%s: live preview failed to restart: %s", *preview_error)
         if self.on_results:
             self.on_results(results)
         return results

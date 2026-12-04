@@ -89,9 +89,10 @@ pixi run lint
    pixi run app --config config/local.yaml
    ```
 
-   Check **Live preview**, verify all four views match their names, and adjust rotation,
-   exposure, gain and metadata as needed. Tick **Load last saved settings on startup** to
-   restore GUI changes next time.
+   Use **Live preview** on each camera tile in turn to verify the views match their names and
+   adjust rotation, exposure, gain and metadata as needed. Only one preview can be on at a
+   time; the first camera is selected by default. Tick **Load last saved settings on startup**
+   to restore GUI changes next time.
 
 ### Start a recording session
 
@@ -101,8 +102,8 @@ pixi run lint
    session's camera folders before starting the experiment.
 3. Click **Start schedule**. Use **Pause** during interruptions, **Resume** to continue, and
    **Stop schedule** when finished. Keep the laptop powered and prevent it from suspending.
-4. If USB bandwidth causes trouble, untick **Live preview**: captures open cameras one at a
-   time. Use **Capture now** and check the log to confirm all four still save successfully.
+4. Use **Capture now** and check the log to confirm all four cameras save successfully.
+   Preview pauses automatically during captures, which open the cameras one at a time.
 
 ### Later sessions and troubleshooting
 
@@ -128,11 +129,13 @@ cannot be changed during a schedule (including while paused) or a capture. The c
 with the other GUI settings and restored on startup if the load-last-settings option is enabled.
 
 ### Saving USB bandwidth
-Untick "Live preview" once settings are dialled in. Cameras then stop streaming; each capture
-opens, warms up, grabs and closes the cameras one at a time (about 3-4 s per camera), so only
-one camera is on the USB bus at once. Tiles keep showing the last captured image, and the
-◀/▶ buttons on each tile browse earlier captures of that camera while capture keeps running.
-Exposure/gain can only be previewed with Live preview on.
+Each camera tile has a **Live preview** checkbox. Selecting one switches off any other preview;
+untick it to stop preview altogether. Click **Full screen** on the live camera to help focus;
+press **Esc** or click **Exit full screen** to return. During each capture the preview pauses,
+and cameras open, warm up, grab and close one at a time (about 3-4 s per camera). Preview then
+resumes. Tiles without live preview show the last captured image, and the ◀/▶ buttons browse
+earlier captures while capture keeps running. Exposure/gain can only be previewed on the selected
+camera.
 
 ## Data layout
 

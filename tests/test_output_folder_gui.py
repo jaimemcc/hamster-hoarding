@@ -112,3 +112,155 @@ def test_cancel_same_folder_and_schedule_protect_active_session(window, tmp_path
     win.stop_schedule()
     app.processEvents()
     assert win.output_btn.isEnabled()
+
+
+def wait_for_preview(win, app):
+    deadline = time.monotonic() + 10
+    while any(not tile.live_check.isEnabled() for tile in win.tiles.values()):
+        assert time.monotonic() < deadline
+        app.processEvents()
+        time.sleep(0.01)
+
+
+def test_preview_selection_and_captures(window, tmp_path):
+    from hamster_hoarding.gui.main_window import MainWindow
+
+    _, app = window
+    settings = Settings(
+        output_dir=str(tmp_path),
+        warmup_seconds=0,
+        cameras=[CameraSettings(name=f"cam{i}", device="mock") for i in (1, 2)],
+    )
+    win = MainWindow(settings)
+    try:
+        first, second = win.tiles["cam1"], win.tiles["cam2"]
+        assert first.live_check.isChecked() and not second.live_check.isChecked()
+        assert set(win.service.cameras) == {"cam1"}
+
+        second.live_check.setChecked(True)
+        wait_for_preview(win, app)
+        assert not first.live_check.isChecked() and second.live_check.isChecked()
+        assert set(win.service.cameras) == {"cam2"}
+        win.capture_now()
+        wait_for_capture(win, app)
+        assert len(first.history) == len(second.history) == 1
+        assert first.history_label.text().startswith("1/1")
+        assert second.history_label.text().startswith("live")
+        assert set(win.service.cameras) == {"cam2"}
+
+        win._save_state()
+        restored = load_settings(tmp_path / "last_used.yaml")
+        assert restored.live_preview and restored.preview_camera == "cam2"
+        restarted = MainWindow(restored)
+        try:
+            assert restarted.tiles["cam2"].live_check.isChecked()
+            assert set(restarted.service.cameras) == {"cam2"}
+        finally:
+            restarted.close()
+        second.live_check.setChecked(False)
+        wait_for_preview(win, app)
+        assert not win.service.cameras
+        assert second.history_label.text().startswith("1/1")
+        win._save_state()
+        assert not load_settings(tmp_path / "last_used.yaml").live_preview
+    finally:
+        win.close()
+
+
+def test_preview_open_failure_leaves_other_cameras_available(window, tmp_path, monkeypatch):
+    from hamster_hoarding import service as service_module
+    from hamster_hoarding.gui.main_window import MainWindow
+
+    _, app = window
+    real_create = service_module.create_camera
+
+    def create_camera(cs):
+        cam = real_create(cs)
+        if cs.name == "cam2":
+            def fail():
+                raise RuntimeError("camera unavailable")
+
+            cam.start = fail
+        return cam
+
+    monkeypatch.setattr(service_module, "create_camera", create_camera)
+    win = MainWindow(Settings(cameras=[
+        CameraSettings(name="cam1", device="mock"),
+        CameraSettings(name="cam2", device="mock"),
+    ]))
+    try:
+        win.tiles["cam2"].live_check.setChecked(True)
+        wait_for_preview(win, app)
+        assert not any(tile.live_check.isChecked() for tile in win.tiles.values())
+        assert not win.service.cameras
+        assert "camera unavailable" in win.tiles["cam2"].image.text()
+        assert "camera unavailable" in win.log.toPlainText()
+        win.tiles["cam1"].live_check.setChecked(True)
+        wait_for_preview(win, app)
+        assert set(win.service.cameras) == {"cam1"}
+    finally:
+        win.close()
+
+
+def test_fullscreen_live_preview_updates_and_exits(window, tmp_path, monkeypatch):
+    import numpy as np
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from hamster_hoarding.cameras.camera import Frame
+    from hamster_hoarding.gui.main_window import MainWindow
+
+    _, app = window
+    win = MainWindow(Settings(
+        output_dir=str(tmp_path),
+        warmup_seconds=0.5,
+        cameras=[CameraSettings(name=f"cam{i}", device="mock") for i in (1, 2)],
+    ))
+    try:
+        first, second = win.tiles["cam1"], win.tiles["cam2"]
+        assert first.fullscreen_btn.isEnabled()
+        assert not second.fullscreen_btn.isEnabled()
+        image = np.zeros((600, 800, 3), dtype=np.uint8)
+        image[:, :] = (0, 0, 255)
+        cam = win.service.cameras["cam1"]
+        monkeypatch.setattr(cam, "latest", lambda: Frame(image, time.time()))
+        first.browse_index = 0  # full screen must follow live even while browsing history
+        first.fullscreen_btn.click()
+        app.processEvents()
+        win._refresh_previews()
+        dialog = win.fullscreen_preview
+        assert dialog.isFullScreen()
+        pixmap = dialog.image.pixmap()
+        assert pixmap.width() / pixmap.devicePixelRatio() > first.image.width()
+        assert pixmap.toImage().pixelColor(10, 10).red() == 255
+
+        image[:, :] = (255, 0, 0)
+        win._refresh_previews()
+        assert dialog.image.pixmap().toImage().pixelColor(10, 10).blue() == 255
+
+        win.capture_now()
+        deadline = time.monotonic() + 10
+        while "paused during capture" not in dialog.status.text():
+            assert time.monotonic() < deadline
+            app.processEvents()
+            time.sleep(0.01)
+        wait_for_capture(win, app)
+        win._refresh_previews()
+        assert dialog.isVisible()
+        assert dialog.status.text() == "cam1: live preview"
+
+        QTest.keyClick(dialog, Qt.Key_Escape)
+        assert not dialog.isVisible()
+        assert set(win.service.cameras) == {"cam1"}
+
+        first.fullscreen_btn.click()
+        second.live_check.setChecked(True)
+        wait_for_preview(win, app)
+        assert not dialog.isVisible()
+        assert not first.fullscreen_btn.isEnabled()
+        assert second.fullscreen_btn.isEnabled()
+        second.live_check.setChecked(False)
+        wait_for_preview(win, app)
+        assert not second.fullscreen_btn.isEnabled()
+    finally:
+        win.close()
